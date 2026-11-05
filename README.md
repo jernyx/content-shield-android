@@ -96,7 +96,7 @@ With "Block app installations" on, ADB installs may be refused. Turn that protec
 ## Removing Content Shield
 
 1. In the app, switch off **Uninstall protection** (wait for the countdown).
-2. Then uninstall normally. If it still cannot be removed because of Device Owner, the reliable way out is a **factory reset**.
+2. Then uninstall normally. You may need to remove the app as Device Owner. If it still cannot be removed, the reliable way out is a **factory reset**.
 
 ## Debugging
 
