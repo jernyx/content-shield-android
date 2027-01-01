@@ -66,8 +66,39 @@ private val TOR_PACKAGES = listOf(
     "org.torproject.torbrowser"
 )
 
+// Routes Discord links from any app to DiscordBlockActivity, so Discord never receives them.
+private fun setDiscordLinksBlocked(context: Context, blocked: Boolean) {
+    val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+    val admin = ComponentName(context, MyDeviceAdminReceiver::class.java)
+    try {
+        // Clear first so repeated calls don't stack duplicate entries
+        dpm.clearPackagePersistentPreferredActivities(admin, context.packageName)
+        if (!blocked) return
+
+        val target = ComponentName(context, DiscordBlockActivity::class.java)
+        fun route(schemes: List<String>, host: String? = null, pathPrefix: String? = null) {
+            val filter = android.content.IntentFilter(Intent.ACTION_VIEW).apply {
+                addCategory(Intent.CATEGORY_DEFAULT)
+                addCategory(Intent.CATEGORY_BROWSABLE)
+                schemes.forEach { addDataScheme(it) }
+                if (host != null) addDataAuthority(host, null)
+                if (pathPrefix != null) addDataPath(pathPrefix, android.os.PatternMatcher.PATTERN_PREFIX)
+            }
+            dpm.addPersistentPreferredActivity(admin, filter, target)
+        }
+        val web = listOf("http", "https")
+        route(listOf("discord"))
+        route(web, "discord.gg")
+        route(web, "www.discord.gg")
+        for (host in listOf("discord.com", "www.discord.com", "discordapp.com")) route(web, host, "/invite")
+    } catch (e: Exception) {
+        e.printStackTrace()
+    }
+}
+
 // Suspends or releases the Tor apps. Releasing leaves alone any the user also put on the blocklist.
 private fun setTorAppsBlocked(context: Context, blocked: Boolean) {
+    setDiscordLinksBlocked(context, blocked)
     val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
     val admin = ComponentName(context, MyDeviceAdminReceiver::class.java)
     val prefs = context.getSharedPreferences("ContentShieldPrefs", Context.MODE_PRIVATE)
@@ -122,6 +153,15 @@ class BlockedPackageInstallReceiver : android.content.BroadcastReceiver() {
         } catch (e: Exception) {
             e.printStackTrace()
         }
+    }
+}
+
+// Receives blocked Discord links, shows a notice and closes straight away.
+class DiscordBlockActivity : Activity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        android.widget.Toast.makeText(this, "Discord link blocked", android.widget.Toast.LENGTH_SHORT).show()
+        finish()
     }
 }
 
@@ -862,7 +902,7 @@ class MainActivity : Activity() {
         val cardDns = buildToggleRow(
             key = "dns",
             title = "Lock DNS & VPN",
-            subtitle = "Prevents modifying Private DNS settings or connecting unauthorized VPNs, and blocks Tor",
+            subtitle = "Prevents modifying Private DNS settings or connecting unauthorized VPNs, blocks Tor apps and stops links from opening Discord",
             initialState = isDnsLocked,
             isDeviceOwner = isDeviceOwner,
             onEnable = {
