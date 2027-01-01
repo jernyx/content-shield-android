@@ -1,5 +1,10 @@
 package com.example.contentshield
 
+import android.view.VelocityTracker
+import android.view.ViewConfiguration
+import android.widget.OverScroller
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.admin.DevicePolicyManager
@@ -52,6 +57,41 @@ import java.util.Locale
 import org.json.JSONArray
 import org.json.JSONObject
 
+// Tor-related apps suspended by "Lock DNS & VPN". They are never added to blocked_packages.
+private val TOR_PACKAGES = listOf(
+    "org.torproject.android",
+    "org.openobservatory.ooniprobe",
+    "org.torproject.torbrowser_alpha",
+    "org.torproject.vpn",
+    "org.torproject.torbrowser"
+)
+
+// Suspends or releases the Tor apps. Releasing leaves alone any the user also put on the blocklist.
+private fun setTorAppsBlocked(context: Context, blocked: Boolean) {
+    val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+    val admin = ComponentName(context, MyDeviceAdminReceiver::class.java)
+    val prefs = context.getSharedPreferences("ContentShieldPrefs", Context.MODE_PRIVATE)
+    val userBlocked = prefs.getStringSet("blocked_packages", emptySet()) ?: emptySet()
+    val targets = if (blocked) TOR_PACKAGES else TOR_PACKAGES.filter { it !in userBlocked }
+    if (targets.isEmpty()) return
+    try {
+        // Packages that aren't installed are just skipped by the system
+        dpm.setPackagesSuspended(admin, targets.toTypedArray(), blocked)
+    } catch (e: Exception) {
+        e.printStackTrace()
+    }
+}
+
+// Re-applies the Tor block if "Lock DNS & VPN" is currently on.
+private fun enforceTorBlock(context: Context) {
+    val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+    val admin = ComponentName(context, MyDeviceAdminReceiver::class.java)
+    if (!dpm.isDeviceOwnerApp(context.packageName)) return
+    if (dpm.getUserRestrictions(admin).getBoolean(UserManager.DISALLOW_CONFIG_PRIVATE_DNS, false)) {
+        setTorAppsBlocked(context, true)
+    }
+}
+
 // setPackagesSuspended() only works on packages that are currently installed, so:
 //  - blocking a package name before it's installed silently fails to actually suspend it
 //  - uninstalling a blocked app loses its suspended state, and reinstalling it doesn't restore it
@@ -63,6 +103,7 @@ class BlockedPackageInstallReceiver : android.content.BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_PACKAGE_ADDED) return
         val pkg = intent.data?.schemeSpecificPart ?: return
+        if (pkg in TOR_PACKAGES) enforceTorBlock(context)
 
         val prefs = context.getSharedPreferences("ContentShieldPrefs", Context.MODE_PRIVATE)
         val blockedSet = prefs.getStringSet("blocked_packages", emptySet()) ?: emptySet()
@@ -821,12 +862,13 @@ class MainActivity : Activity() {
         val cardDns = buildToggleRow(
             key = "dns",
             title = "Lock DNS & VPN",
-            subtitle = "Prevents modifying Private DNS settings or connecting unauthorized VPNs",
+            subtitle = "Prevents modifying Private DNS settings or connecting unauthorized VPNs, and blocks Tor",
             initialState = isDnsLocked,
             isDeviceOwner = isDeviceOwner,
             onEnable = {
                 dpm.addUserRestriction(adminComponent, UserManager.DISALLOW_CONFIG_PRIVATE_DNS)
                 dpm.addUserRestriction(adminComponent, UserManager.DISALLOW_CONFIG_VPN)
+                setTorAppsBlocked(this, true)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     try {
                         dpm.setGlobalPrivateDnsModeSpecifiedHost(adminComponent, "dns.adguard-dns.com")
@@ -836,6 +878,7 @@ class MainActivity : Activity() {
             onDisable = {
                 dpm.clearUserRestriction(adminComponent, UserManager.DISALLOW_CONFIG_PRIVATE_DNS)
                 dpm.clearUserRestriction(adminComponent, UserManager.DISALLOW_CONFIG_VPN)
+                setTorAppsBlocked(this, false)
             }
         )
 
@@ -2081,6 +2124,7 @@ class MainActivity : Activity() {
 
     private fun resyncBlockedPackages(isDeviceOwner: Boolean) {
         if (!isDeviceOwner) return
+        enforceTorBlock(this)
         val blockedSet = prefs.getStringSet("blocked_packages", emptySet()) ?: emptySet()
         val nowMs = System.currentTimeMillis()
         for (pkg in blockedSet) {
@@ -2129,6 +2173,7 @@ class MainActivity : Activity() {
         } catch (e: Exception) {
             e.printStackTrace()
         }
+        enforceTorBlock(this)
         refreshBlockedAppsList(dpm.isDeviceOwnerApp(packageName))
     }
 
@@ -2985,7 +3030,7 @@ class MainActivity : Activity() {
             setPadding(dp(24), dp(16), dp(24), dp(20))
         }
         val etUrl = EditText(this).apply {
-            hint = "example.com/path"
+            hint = "example.com or example.com/path"
             setTextColor(Color.WHITE)
             setHintTextColor(Color.GRAY)
             inputType = android.text.InputType.TYPE_CLASS_TEXT or
@@ -2997,14 +3042,16 @@ class MainActivity : Activity() {
             .setView(themedDialogContent("Block a website", extra = container))
             .setPositiveButton("Block") { _, _ ->
                 val raw = etUrl.text.toString().trim()
-                    .removePrefix("https://").removePrefix("http://").trimEnd('/')
-                if (raw.isNotEmpty() && raw.contains('/')) {
+                    .lowercase().removePrefix("https://").removePrefix("http://")
+                    .removePrefix("www.").trimEnd('/')
+                val host = raw.substringBefore('/')
+                if (host.contains('.') && !host.startsWith('.') && !host.endsWith('.') && raw.none { it.isWhitespace() }) {
                     addBlockedUrl(raw)
                 } else if (raw.isNotEmpty()) {
                     val d = themedDialogBuilder()
                         .setView(themedDialogContent(
                             "Wrong URL format",
-                            "Enter a URL in the format \"example.com/path\""
+                            "Enter a website like \"example.com\" or \"example.com/path\""
                         ))
                         .setPositiveButton("Got it", null).create()
                     applyDialogTheme(d); d.show()
@@ -3350,58 +3397,35 @@ class MainActivity : Activity() {
         dialog.show()
     }
 
-    // Shows a dialog asking for optional unblock duration (empty = permanent).
-    // onProceed is called with: null for permanent unblock, or Int (minutes) for temporary.
+    // Asks temporary or permanent. onProceed gets null for permanent, or minutes for temporary.
     private fun showUnblockDurationDialog(
         pkg: String,
         btnUnblock: TextView,
         tvCountdown: TextView,
         onProceed: (durationMinutes: Int?) -> Unit
     ) {
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(24), dp(16), dp(24), dp(0))
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val input = EditText(this).apply {
-            inputType = android.text.InputType.TYPE_CLASS_NUMBER
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.GRAY)
-        }
-        val tvUnit = TextView(this).apply {
-            text = "minutes"
-            setTextColor(Color.WHITE)
-            setPadding(dp(8), 0, 0, 0)
-        }
-        container.addView(input)
-        container.addView(tvUnit)
-        container.layoutParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(24) }
-
         val dialog = themedDialogBuilder()
-            .setView(themedDialogContent(
-                "Unblock duration?",
-                "Type duration for temporary unblock. Leave empty to unblock permanently.",
-                container
-            ))
-            .setPositiveButton("Unblock") { _, _ ->
-                val text = input.text.toString().trim()
-                if (text.isEmpty()) {
-                    onProceed(null) // permanent
-                } else {
-                    val minutes = text.toIntOrNull()
-                    if (minutes != null && minutes > 0) {
-                        onProceed(minOf(minutes, 720)) // temporary, capped at 12h
-                    } else {
-                        onProceed(null) // invalid → permanent
-                    }
-                }
-            }
+            .setView(themedDialogContent("Unblock", "Unblock temporarily or permanently?"))
+            .setPositiveButton("Temporary") { _, _ -> showDurationPickerDialog(onProceed) }
+            .setNegativeButton("Permanent") { _, _ -> onProceed(null) }
+            .create()
+        applyDialogTheme(dialog)
+        dialog.show()
+    }
+
+    // Minute wheel, 1 minute to 12 hours.
+    private fun showDurationPickerDialog(onPicked: (Int) -> Unit) {
+        val wheel = DurationWheelView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(20) }
+        }
+        val dialog = themedDialogBuilder()
+            .setView(themedDialogContent("Unblock for how long?", extra = wheel))
+            .setPositiveButton("OK") { _, _ -> onPicked(wheel.totalMinutes) }
             .setNegativeButton("Cancel", null)
             .create()
         applyDialogTheme(dialog)
-        dialog.window?.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         dialog.show()
     }
 
@@ -3423,6 +3447,7 @@ class MainActivity : Activity() {
         }
 
         // Refresh UI to show the countdown row
+        enforceTorBlock(this)
         refreshBlockedAppsList(dpm.isDeviceOwnerApp(packageName))
     }
 
@@ -3614,5 +3639,122 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         super.onDestroy()
         timerRunnable?.let { handler.removeCallbacks(it) }
+    }
+}
+
+/** Clock-style duration wheel. Only minutes scroll; hours roll over automatically. 1 min to 12 h. */
+class DurationWheelView(context: Context) : View(context) {
+    private val maxMinutes = 720
+    private val density = resources.displayMetrics.density
+    private val itemHeight = 56 * density
+    private val maxScroll = (maxMinutes - 1) * itemHeight
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+
+    // Scroll offset in pixels; 0 = 1 minute. Starts at 15 minutes.
+    private var offset = 14 * itemHeight
+    val totalMinutes: Int get() = (offset / itemHeight).roundToInt() + 1
+
+    private val scroller = OverScroller(context)
+    private var tracker: VelocityTracker? = null
+    private var downY = 0f
+    private var lastY = 0f
+    private var dragged = false
+
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
+
+    private fun text(c: Canvas, s: String, x: Float, y: Float, sp: Float, color: Int, bold: Boolean = false) {
+        paint.textSize = sp * resources.displayMetrics.scaledDensity
+        paint.color = color
+        paint.typeface = if (bold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        c.drawText(s, x, y - (paint.ascent() + paint.descent()) / 2, paint)
+    }
+
+    override fun onMeasure(widthSpec: Int, heightSpec: Int) {
+        setMeasuredDimension(MeasureSpec.getSize(widthSpec), (itemHeight * 3 + 24 * density).toInt())
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val centerY = itemHeight * 1.5f
+        val hoursX = width * 0.3f
+        val minutesX = width * 0.7f
+
+        // Highlight band behind the selected time
+        paint.color = Color.parseColor("#0D0D0F")
+        canvas.drawRoundRect(0f, itemHeight, width.toFloat(), itemHeight * 2, 14 * density, 14 * density, paint)
+
+        val total = totalMinutes
+        text(canvas, String.format(Locale.US, "%02d", total / 60), hoursX, centerY, 34f, Color.WHITE, true)
+        text(canvas, ":", width * 0.5f, centerY, 30f, Color.WHITE, true)
+
+        canvas.save()
+        canvas.clipRect(0f, 0f, width.toFloat(), itemHeight * 3)
+        for (value in total - 2..total + 2) {
+            if (value < 1 || value > maxMinutes) continue
+            val y = centerY + (value - 1) * itemHeight - offset
+            val selected = value == total
+            text(canvas, String.format(Locale.US, "%02d", value % 60), minutesX, y,
+                if (selected) 34f else 24f,
+                if (selected) Color.WHITE else Color.parseColor("#5A5A5E"), selected)
+        }
+        canvas.restore()
+
+        val labelY = itemHeight * 3 + 10 * density
+        text(canvas, "hours", hoursX, labelY, 12f, Color.parseColor("#9E9E9E"))
+        text(canvas, "minutes", minutesX, labelY, 12f, Color.parseColor("#9E9E9E"))
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        // Only the minutes half starts a gesture
+        if (event.actionMasked == MotionEvent.ACTION_DOWN && event.x < width / 2f) return false
+        val velocity = tracker ?: VelocityTracker.obtain().also { tracker = it }
+        velocity.addMovement(event)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                parent.requestDisallowInterceptTouchEvent(true)
+                scroller.forceFinished(true)
+                downY = event.y
+                lastY = event.y
+                dragged = false
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (abs(event.y - downY) > touchSlop) dragged = true
+                scrollBy(lastY - event.y)
+                lastY = event.y
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                velocity.computeCurrentVelocity(1000)
+                if (!dragged && event.actionMasked == MotionEvent.ACTION_UP) {
+                    // Tap above or below the selection steps by one minute
+                    if (event.y < itemHeight) snapTo(totalMinutes - 1)
+                    else if (event.y > itemHeight * 2) snapTo(totalMinutes + 1)
+                    else snapTo(totalMinutes)
+                } else if (abs(velocity.yVelocity) > 300 * density) {
+                    scroller.fling(0, offset.toInt(), 0, -velocity.yVelocity.toInt(), 0, 0, 0, maxScroll.toInt())
+                    postInvalidateOnAnimation()
+                } else snapTo(totalMinutes)
+                velocity.recycle()
+                tracker = null
+            }
+        }
+        return true
+    }
+
+    private fun scrollBy(dy: Float) {
+        offset = (offset + dy).coerceIn(0f, maxScroll)
+        invalidate()
+    }
+
+    private fun snapTo(minutes: Int) {
+        val target = (minutes.coerceIn(1, maxMinutes) - 1) * itemHeight
+        scroller.startScroll(0, offset.roundToInt(), 0, (target - offset).roundToInt(), 200)
+        postInvalidateOnAnimation()
+    }
+
+    override fun computeScroll() {
+        if (!scroller.computeScrollOffset()) return
+        offset = scroller.currY.toFloat().coerceIn(0f, maxScroll)
+        // After a fling, settle exactly on a minute
+        if (scroller.isFinished && abs(offset - (totalMinutes - 1) * itemHeight) > 1f) snapTo(totalMinutes)
+        postInvalidateOnAnimation()
     }
 }
